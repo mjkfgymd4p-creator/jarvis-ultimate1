@@ -72,7 +72,11 @@ describe("runChatTurn", () => {
     await run(clientWith(spy), "Hallo");
     expect(body.model).toBe("claude-opus-5-5");
     expect(body.stream).toBe(true);
-    expect(body.thinking).toEqual({ type: "adaptive", display: "summarized" });
+    expect(body.thinking).toEqual({
+      type: "adaptive",
+      display: "summarized",
+      block_binding: { prefix_mismatch_behavior: "drop_block" },
+    });
     expect(body.output_config).toEqual({ effort: "medium" });
     expect(body.fallbacks).toBe("default");
     expect(headers.get("anthropic-beta")).toContain("server-side-fallback-2026-07-01");

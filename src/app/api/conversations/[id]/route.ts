@@ -6,7 +6,8 @@ import {
   loadMessages,
   renameConversation,
 } from "@/lib/conversations";
-import { toDisplayMessages } from "@/lib/display";
+import { referencedFileIds, toDisplayMessages, type FileInfo } from "@/lib/display";
+import { getAttachments } from "@/lib/user-data";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -16,10 +17,16 @@ export async function GET(_req: Request, { params }: Ctx) {
   const { id } = await params;
   const conv = await getConversation(user.id, id);
   if (!conv) return Response.json({ error: "Gespräch nicht gefunden" }, { status: 404 });
-  const messages = await loadMessages(id);
+  const messages = (await loadMessages(id)) as Parameters<typeof toDisplayMessages>[0];
+  const files = new Map<string, FileInfo>(
+    (await getAttachments(user.id, referencedFileIds(messages))).map((a) => [
+      a.id,
+      { id: a.id, name: a.name, mimeType: a.mimeType, preview: a.preview },
+    ]),
+  );
   return Response.json({
     conversation: { id: conv.id, title: conv.title },
-    messages: toDisplayMessages(messages as Parameters<typeof toDisplayMessages>[0]),
+    messages: toDisplayMessages(messages, files),
   });
 }
 
