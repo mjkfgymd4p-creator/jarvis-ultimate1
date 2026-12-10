@@ -3,8 +3,11 @@
 
 export type Source = { url: string; title: string };
 
+export type FileInfo = { id: string; name: string; mimeType: string; preview: string | null };
+
 export type Part =
   | { type: "text"; text: string }
+  | { type: "files"; items: FileInfo[] }
   | { type: "thinking"; text: string }
   | { type: "tool"; id: string; name: string; status: "running" | "done" | "error" }
   | { type: "sources"; items: Source[] };
@@ -24,8 +27,10 @@ type AnyBlock = {
   tool_use_id?: string;
   is_error?: boolean;
   content?: unknown;
+  title?: string;
+  source?: { type?: string; file_id?: string; media_type?: string };
 };
-type StoredMessage = { role: "user" | "assistant"; content: string | AnyBlock[] };
+type StoredMessage = { role: "user" | "assistant" | "system"; content: string | AnyBlock[] };
 
 export function extractSources(content: unknown): Source[] {
   if (!Array.isArray(content)) return [];
@@ -56,7 +61,24 @@ export function appendText(parts: Part[], type: "text" | "thinking", text: strin
   return [...parts, { type, text }];
 }
 
-export function toDisplayMessages(messages: StoredMessage[]): DisplayMessage[] {
+/** File ids referenced by image and document blocks in user messages. */
+export function referencedFileIds(messages: StoredMessage[]): string[] {
+  const ids = new Set<string>();
+  for (const m of messages) {
+    if (m.role !== "user" || typeof m.content === "string") continue;
+    for (const b of m.content) {
+      if ((b.type === "image" || b.type === "document") && b.source?.type === "file" && b.source.file_id) {
+        ids.add(b.source.file_id);
+      }
+    }
+  }
+  return [...ids];
+}
+
+export function toDisplayMessages(
+  messages: StoredMessage[],
+  files: Map<string, FileInfo> = new Map(),
+): DisplayMessage[] {
   const out: DisplayMessage[] = [];
   const toolIndex = new Map<string, { msg: DisplayMessage; idx: number }>();
 
@@ -69,10 +91,25 @@ export function toDisplayMessages(messages: StoredMessage[]): DisplayMessage[] {
   };
 
   for (const m of messages) {
+    if (m.role === "system") continue; // context messages are not shown
     const blocks: AnyBlock[] =
       typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
 
     if (m.role === "user") {
+      const attached: FileInfo[] = [];
+      for (const b of blocks) {
+        if ((b.type === "image" || b.type === "document") && b.source?.file_id) {
+          const id = b.source.file_id;
+          attached.push(
+            files.get(id) ?? {
+              id,
+              name: b.title || (b.type === "image" ? "Bild" : "Dokument"),
+              mimeType: b.type === "image" ? "image/*" : "application/octet-stream",
+              preview: null,
+            },
+          );
+        }
+      }
       const text = blocks
         .filter((b) => b.type === "text")
         .map((b) => b.text ?? "")
@@ -86,7 +123,10 @@ export function toDisplayMessages(messages: StoredMessage[]): DisplayMessage[] {
           }
         }
       }
-      if (text) out.push({ id: `u${out.length}`, role: "user", parts: [{ type: "text", text }] });
+      const parts: Part[] = [];
+      if (attached.length) parts.push({ type: "files", items: attached });
+      if (text) parts.push({ type: "text", text });
+      if (parts.length) out.push({ id: `u${out.length}`, role: "user", parts });
       continue;
     }
 

@@ -7,7 +7,7 @@ import type {
 } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { extractSources, type Source } from "../display";
 import { SYSTEM_PROMPT } from "./system-prompt";
-import { createTools } from "./tools";
+import { createTools, type ToolContext } from "./tools";
 
 export const MODEL = process.env.JARVIS_MODEL || "claude-opus-5-5";
 export const EFFORT = (process.env.JARVIS_EFFORT || "medium") as
@@ -75,9 +75,11 @@ export async function runChatTurn(opts: {
   onEvent: (event: ChatEvent) => void;
   onPersist: (msg: PersistMessage) => Promise<void>;
   signal?: AbortSignal;
+  /** Enables the per-user tools (memory, notes, to-dos, reminders). */
+  toolContext?: ToolContext;
 }): Promise<void> {
   const { client, onEvent, onPersist, signal } = opts;
-  const tools = createTools();
+  const tools = createTools(opts.toolContext);
   const toolNames = new Map<string, string>();
 
   const makeRunner = (messages: BetaMessageParam[]) =>
@@ -88,11 +90,18 @@ export async function runChatTurn(opts: {
         system: [
           { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
         ],
-        thinking: { type: "adaptive", display: "summarized" },
+        // drop_block: if the prefix of an older conversation changed (e.g. a
+        // new tool or prompt after an update), its earlier thinking blocks are
+        // dropped instead of failing the request.
+        thinking: {
+          type: "adaptive",
+          display: "summarized",
+          block_binding: { prefix_mismatch_behavior: "drop_block" },
+        },
         output_config: { effort: EFFORT },
         tools,
         messages,
-        betas: ["server-side-fallback-2026-07-01"],
+        betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
         fallbacks: "default",
         cache_control: { type: "ephemeral" },
         max_iterations: MAX_ITERATIONS,

@@ -2,6 +2,7 @@ import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import type { BetaToolUnion } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { all, create } from "mathjs";
 import { z } from "zod";
+import { ITEM_KINDS, type ItemRecord, type ItemStore, type MemoryStore } from "../stores";
 
 // ---------------------------------------------------------------------------
 // Calculator (sandboxed mathjs instance)
@@ -188,15 +189,194 @@ export async function getWeather(location: string, days = 3): Promise<string> {
 // Tool definitions for the Claude tool runner
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Memory, notes, to-dos and reminders (per user)
+// ---------------------------------------------------------------------------
+
+export type ToolContext = {
+  memory: MemoryStore;
+  items: ItemStore;
+  /** IANA time zone of the user, used to show dates. */
+  timezone: string;
+};
+
+/** Parses an ISO 8601 date-time; an explicit offset (or Z) is required. */
+export function parseDueAt(value: string): Date {
+  const v = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(v)) {
+    throw new Error(
+      `Ungültiges Datum "${value}". Erwartet ISO 8601 mit Zeitzonen-Offset, z. B. 2026-12-24T18:00:00+01:00.`,
+    );
+  }
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) throw new Error(`Ungültiges Datum "${value}".`);
+  return d;
+}
+
+export function formatLocal(date: Date, timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat("de-DE", {
+      timeZone: timezone,
+      dateStyle: "full",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+const KIND_LABEL: Record<string, string> = { note: "Notiz", todo: "Aufgabe", reminder: "Erinnerung" };
+
+function describeItem(i: ItemRecord, timezone: string) {
+  return {
+    id: i.id,
+    art: KIND_LABEL[i.kind] ?? i.kind,
+    titel: i.title,
+    ...(i.details ? { details: i.details } : {}),
+    ...(i.dueAt
+      ? { faellig: formatLocal(i.dueAt, timezone), faellig_iso: i.dueAt.toISOString() }
+      : {}),
+    erledigt: i.done,
+  };
+}
+
+function userDataTools(ctx: ToolContext) {
+  const remember = betaZodTool({
+    name: "remember",
+    description:
+      "Speichert dauerhaft eine Information über den Nutzer (z. B. Name, Wohnort, Vorlieben, Familie, Beruf, wiederkehrende Wünsche), die in künftigen Gesprächen nützlich ist. Nutze es, wenn der Nutzer dich bittet, dir etwas zu merken, oder wenn er etwas Dauerhaftes über sich erzählt. Speichere einen kurzen, eigenständigen Satz in der dritten Person. Speichere keine Passwörter, PINs oder Zugangsdaten.",
+    inputSchema: z.object({
+      fact: z.string().trim().min(2).max(500).describe("Die Information als kurzer Satz, z. B. 'Wohnt in Hamburg.'"),
+    }),
+    run: async ({ fact }) => {
+      const rec = await ctx.memory.add(fact);
+      return JSON.stringify({ gespeichert: true, id: rec.id, fakt: rec.content });
+    },
+    eager_input_streaming: true,
+  });
+
+  const forget = betaZodTool({
+    name: "forget",
+    description:
+      "Löscht eine gespeicherte Information über den Nutzer anhand ihrer id (die ids stehen im Nutzerkontext). Nutze es, wenn der Nutzer sagt, dass etwas nicht mehr stimmt oder vergessen werden soll. Um eine Information zu ändern: erst die alte löschen, dann die neue mit remember speichern.",
+    inputSchema: z.object({ id: z.string().min(1).max(64) }),
+    run: async ({ id }) => {
+      const ok = await ctx.memory.remove(id);
+      if (!ok) throw new Error(`Keine gespeicherte Information mit id ${id}`);
+      return JSON.stringify({ geloescht: true, id });
+    },
+    eager_input_streaming: true,
+  });
+
+  const createItem = betaZodTool({
+    name: "create_item",
+    description:
+      "Legt eine Notiz, Aufgabe (To-do) oder Erinnerung für den Nutzer an. Erinnerungen brauchen due_at; die App benachrichtigt den Nutzer zu diesem Zeitpunkt. Aufgaben können optional ein Fälligkeitsdatum haben. Für relative Angaben ('morgen um 9', 'in 2 Stunden') rufe vorher get_current_time auf.",
+    inputSchema: z.object({
+      kind: z.enum(ITEM_KINDS).describe("note = Notiz, todo = Aufgabe, reminder = Erinnerung"),
+      title: z.string().trim().min(1).max(200).describe("Kurzer Titel"),
+      details: z.string().trim().max(5000).optional().describe("Optionaler längerer Text"),
+      due_at: z
+        .string()
+        .max(40)
+        .optional()
+        .describe("Zeitpunkt als ISO 8601 mit Offset, z. B. 2026-12-24T18:00:00+01:00"),
+    }),
+    run: async ({ kind, title, details, due_at }) => {
+      const dueAt = due_at ? parseDueAt(due_at) : null;
+      if (kind === "reminder" && !dueAt) throw new Error("Eine Erinnerung braucht due_at.");
+      const rec = await ctx.items.create({ kind, title, details: details || null, dueAt });
+      return JSON.stringify({ angelegt: true, eintrag: describeItem(rec, ctx.timezone) });
+    },
+    eager_input_streaming: true,
+  });
+
+  const listItems = betaZodTool({
+    name: "list_items",
+    description:
+      "Listet die Notizen, Aufgaben und Erinnerungen des Nutzers auf (standardmäßig nur offene). Nutze es für Fragen wie 'Was steht an?', 'Zeig meine Notizen' oder bevor du einen Eintrag änderst.",
+    inputSchema: z.object({
+      kind: z.enum(ITEM_KINDS).optional().describe("Nur diese Art anzeigen"),
+      include_done: z.boolean().optional().describe("Auch erledigte Einträge anzeigen"),
+    }),
+    run: async ({ kind, include_done }) => {
+      const rows = await ctx.items.list({ kind, includeDone: include_done ?? false });
+      return JSON.stringify({
+        anzahl: rows.length,
+        eintraege: rows.slice(0, 100).map((r) => describeItem(r, ctx.timezone)),
+      });
+    },
+    eager_input_streaming: true,
+  });
+
+  const updateItem = betaZodTool({
+    name: "update_item",
+    description:
+      "Ändert einen Eintrag (Notiz, Aufgabe, Erinnerung) anhand seiner id: Titel, Details, Zeitpunkt oder erledigt-Status. Die id bekommst du von list_items oder create_item.",
+    inputSchema: z.object({
+      id: z.string().min(1).max(64),
+      title: z.string().trim().min(1).max(200).optional(),
+      details: z.string().trim().max(5000).nullable().optional(),
+      due_at: z
+        .string()
+        .max(40)
+        .nullable()
+        .optional()
+        .describe("Neuer Zeitpunkt (ISO 8601 mit Offset) oder null zum Entfernen"),
+      done: z.boolean().optional().describe("true = erledigt"),
+    }),
+    run: async ({ id, title, details, due_at, done }) => {
+      const rec = await ctx.items.update(id, {
+        title,
+        details: details === undefined ? undefined : details || null,
+        dueAt: due_at === undefined ? undefined : due_at === null ? null : parseDueAt(due_at),
+        done,
+      });
+      if (!rec) throw new Error(`Kein Eintrag mit id ${id}`);
+      return JSON.stringify({ geaendert: true, eintrag: describeItem(rec, ctx.timezone) });
+    },
+    eager_input_streaming: true,
+  });
+
+  const deleteItem = betaZodTool({
+    name: "delete_item",
+    description: "Löscht einen Eintrag (Notiz, Aufgabe, Erinnerung) endgültig anhand seiner id.",
+    inputSchema: z.object({ id: z.string().min(1).max(64) }),
+    run: async ({ id }) => {
+      const ok = await ctx.items.remove(id);
+      if (!ok) throw new Error(`Kein Eintrag mit id ${id}`);
+      return JSON.stringify({ geloescht: true, id });
+    },
+    eager_input_streaming: true,
+  });
+
+  return [remember, forget, createItem, listItems, updateItem, deleteItem];
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions for the Claude tool runner
+// ---------------------------------------------------------------------------
+
 export const TOOL_LABELS: Record<string, string> = {
   get_weather: "Wetter abrufen",
   calculate: "Rechnen",
   get_current_time: "Uhrzeit",
   web_search: "Websuche",
   web_fetch: "Webseite lesen",
+  remember: "Merken",
+  forget: "Vergessen",
+  create_item: "Eintrag anlegen",
+  list_items: "Einträge ansehen",
+  update_item: "Eintrag ändern",
+  delete_item: "Eintrag löschen",
 };
 
-export function createTools() {
+/**
+ * The tool set. It must stay the same for every request of a conversation
+ * (tools are part of the cached, thinking-bound prefix), so the per-user tools
+ * are always included when a context is given.
+ */
+export function createTools(ctx?: ToolContext) {
   const weatherTool = betaZodTool({
     name: "get_weather",
     description:
@@ -240,5 +420,11 @@ export function createTools() {
     { type: "web_fetch_20260318", name: "web_fetch", max_uses: 5 },
   ];
 
-  return [weatherTool, calculatorTool, timeTool, ...serverTools];
+  return [
+    weatherTool,
+    calculatorTool,
+    timeTool,
+    ...(ctx ? userDataTools(ctx) : []),
+    ...serverTools,
+  ];
 }

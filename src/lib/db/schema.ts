@@ -1,6 +1,7 @@
 import {
   boolean,
   index,
+  integer,
   jsonb,
   pgTable,
   text,
@@ -99,11 +100,69 @@ export const message = pgTable(
     conversationId: text("conversation_id")
       .notNull()
       .references(() => conversation.id, { onDelete: "cascade" }),
-    role: text("role", { enum: ["user", "assistant"] }).notNull(),
+    // "system" rows are mid-conversation context messages (memories, time zone,
+    // voice mode), appended when that context changes.
+    role: text("role", { enum: ["user", "assistant", "system"] }).notNull(),
     content: jsonb("content").notNull(),
     createdAt: timestamp("created_at", { precision: 6 }).notNull().defaultNow(),
   },
   (t) => [index("message_conversation_idx").on(t.conversationId, t.createdAt)],
+);
+
+/** Facts Jarvis remembers about a user across conversations. */
+export const memory = pgTable(
+  "memory",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("memory_user_idx").on(t.userId, t.createdAt)],
+);
+
+/** Notes, to-dos and reminders. */
+export const item = pgTable(
+  "item",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["note", "todo", "reminder"] }).notNull(),
+    title: text("title").notNull(),
+    details: text("details"),
+    dueAt: timestamp("due_at"),
+    done: boolean("done").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("item_user_idx").on(t.userId, t.createdAt),
+    index("item_user_due_idx").on(t.userId, t.dueAt),
+  ],
+);
+
+/**
+ * Files a user uploaded (stored in the Anthropic Files API; `id` is the
+ * file_id). Used to check ownership and to show names and image previews.
+ */
+export const attachment = pgTable(
+  "attachment",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    mimeType: text("mime_type").notNull(),
+    size: integer("size").notNull(),
+    preview: text("preview"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("attachment_user_idx").on(t.userId)],
 );
 
 export const schema = {
@@ -113,4 +172,7 @@ export const schema = {
   verification,
   conversation,
   message,
+  memory,
+  item,
+  attachment,
 };
