@@ -7,7 +7,10 @@
  * Behaviour: if the latest user text contains a digit and an operator
  * (e.g. "Was ist 12*7?") and no tool result was returned yet, the mock calls
  * the `calculate` tool first; after a tool result it answers with the result.
- * Otherwise it echoes a short greeting.
+ * "Merk dir: …" calls `remember`, "Erinnere mich …" calls `create_item`,
+ * "Was weißt du über mich?" answers from the newest context system message,
+ * attached files are acknowledged by name/type. Otherwise it echoes a short
+ * greeting. POST /v1/files (Files API uploads) returns fake file metadata.
  */
 
 type SseEvent = { event: string; data: unknown };
@@ -121,7 +124,15 @@ function messageEvents(
   return events;
 }
 
-type ApiMessage = { role: string; content: string | { type: string; text?: string; content?: unknown }[] };
+type ApiBlock = {
+  type: string;
+  text?: string;
+  content?: unknown;
+  name?: string;
+  input?: Record<string, unknown>;
+  title?: string;
+};
+type ApiMessage = { role: string; content: string | ApiBlock[] };
 
 function lastUserText(messages: ApiMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -136,6 +147,19 @@ function lastUserText(messages: ApiMessage[]): string {
 
 export const mockFetch: typeof fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/v1/files")) {
+    const form = init?.body instanceof FormData ? init.body : null;
+    const file = form?.get("file");
+    return Response.json({
+      id: `file_mock_${Date.now().toString(36)}_${++counter}`,
+      type: "file",
+      filename: file instanceof File ? file.name : "upload",
+      mime_type: file instanceof File ? file.type : "application/octet-stream",
+      size_bytes: file instanceof File ? file.size : 0,
+      created_at: new Date().toISOString(),
+      downloadable: false,
+    });
+  }
   if (!url.includes("/v1/messages")) {
     return new Response(JSON.stringify({ error: "mock: not found" }), { status: 404 });
   }
@@ -146,6 +170,25 @@ export const mockFetch: typeof fetch = async (input, init) => {
   const toolResult = lastBlocks.find((b) => b.type === "tool_result");
 
   if (toolResult) {
+    const prev = messages[messages.length - 2];
+    const toolUse =
+      prev && Array.isArray(prev.content) ? prev.content.find((b) => b.type === "tool_use") : undefined;
+    if (toolUse?.name === "remember") {
+      return sse(
+        messageEvents(
+          [{ type: "text", text: `Alles klar, ich habe mir gemerkt: ${String(toolUse.input?.fact)}` }],
+          "end_turn",
+        ),
+      );
+    }
+    if (toolUse?.name === "create_item") {
+      return sse(
+        messageEvents(
+          [{ type: "text", text: `Erledigt, ich erinnere dich an „${String(toolUse.input?.title)}“.` }],
+          "end_turn",
+        ),
+      );
+    }
     const resultText =
       typeof toolResult.content === "string"
         ? toolResult.content
@@ -156,6 +199,61 @@ export const mockFetch: typeof fetch = async (input, init) => {
   }
 
   const text = lastUserText(messages);
+
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  const files = Array.isArray(lastUser?.content)
+    ? lastUser.content.filter((b) => b.type === "image" || b.type === "document")
+    : [];
+  if (files.length) {
+    const names = files.map((f) => (f.type === "image" ? "ein Bild" : `das Dokument „${f.title}“`));
+    return sse(
+      messageEvents([{ type: "text", text: `Ich sehe ${names.join(" und ")}. (Demo-Modus)` }], "end_turn"),
+    );
+  }
+
+  const remember = text.match(/merk(?:e)? dir[:,]?\s*(.+)/i);
+  if (remember) {
+    return sse(
+      messageEvents(
+        [{ type: "tool_use", id: `toolu_mock_${++counter}`, name: "remember", input: { fact: remember[1].trim() } }],
+        "tool_use",
+      ),
+    );
+  }
+
+  const remind = text.match(/erinnere? mich(?: daran)?[,:]?\s*(.+)/i);
+  if (remind) {
+    const dueAt = new Date(Date.now() + 2000).toISOString();
+    return sse(
+      messageEvents(
+        [
+          {
+            type: "tool_use",
+            id: `toolu_mock_${++counter}`,
+            name: "create_item",
+            input: { kind: "reminder", title: remind[1].trim(), due_at: dueAt },
+          },
+        ],
+        "tool_use",
+      ),
+    );
+  }
+
+  if (/was wei(ß|ss)t du über mich/i.test(text)) {
+    const ctx = [...messages].reverse().find((m) => m.role === "system");
+    const ctxText = typeof ctx?.content === "string" ? ctx.content : "";
+    const facts = ctxText
+      .split("\n")
+      .filter((l) => l.startsWith("- "))
+      .map((l) => l.replace(/^- [^:]+: /, ""));
+    return sse(
+      messageEvents(
+        [{ type: "text", text: facts.length ? `Ich weiß: ${facts.join(" ")}` : "Ich weiß noch nichts über dich." }],
+        "end_turn",
+      ),
+    );
+  }
+
   const expr = text.match(/[\d.]+\s*[-+*/^]\s*[\d.]+(?:\s*[-+*/^]\s*[\d.]+)*/);
   if (expr) {
     return sse(

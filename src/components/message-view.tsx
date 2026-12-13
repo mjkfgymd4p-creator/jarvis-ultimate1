@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import type { DisplayMessage, Part } from "@/lib/display";
+import { SentFiles } from "./file-chip";
 
 const TOOL_LABELS: Record<string, string> = {
   get_weather: "Wetter",
@@ -12,6 +13,12 @@ const TOOL_LABELS: Record<string, string> = {
   get_current_time: "Uhrzeit",
   web_search: "Websuche",
   web_fetch: "Webseite lesen",
+  remember: "Gemerkt",
+  forget: "Vergessen",
+  create_item: "Eintrag angelegt",
+  list_items: "Einträge angesehen",
+  update_item: "Eintrag geändert",
+  delete_item: "Eintrag gelöscht",
 };
 
 const Markdown = memo(function Markdown({ text }: { text: string }) {
@@ -115,11 +122,15 @@ export function MessageView({
 
   if (message.role === "user") {
     const text = message.parts.map((p) => (p.type === "text" ? p.text : "")).join("");
+    const files = message.parts.flatMap((p) => (p.type === "files" ? p.items : []));
     return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-user px-4 py-2.5 text-white shadow-sm">
-          {text}
-        </div>
+      <div className="flex flex-col items-end gap-2" data-testid="user-message">
+        {files.length > 0 && <SentFiles items={files} />}
+        {text && (
+          <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-user px-4 py-2.5 text-white shadow-sm">
+            {text}
+          </div>
+        )}
       </div>
     );
   }
@@ -141,6 +152,7 @@ export function MessageView({
           if (part.type === "thinking")
             return <Thinking key={i} text={part.text} active={!!streaming && i === lastIdx} />;
           if (part.type === "sources") return <Sources key={i} items={part.items} />;
+          if (part.type === "files") return null;
           return (
             <div key={i}>
               <ToolBadge part={part} />

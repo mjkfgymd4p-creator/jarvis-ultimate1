@@ -4,20 +4,34 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatEvent } from "@/lib/ai/chat";
 import { signOut, useSession } from "@/lib/auth-client";
-import { appendText, type DisplayMessage, type Part } from "@/lib/display";
+import { appendText, type DisplayMessage, type FileInfo, type Part } from "@/lib/display";
 import { readNdjson } from "@/lib/ndjson";
+import { speak as speakText } from "@/lib/speech";
 import { Composer } from "./composer";
 import { Logo } from "./logo";
 import { MessageView } from "./message-view";
+import { Organizer, type OrganizerTab } from "./organizer";
+import { ReminderAlerts } from "./reminder-alerts";
+import { VoiceMode } from "./voice-mode";
 
 type ConversationItem = { id: string; title: string; updatedAt: string };
 
 const SUGGESTIONS = [
   "Wie wird das Wetter morgen in Berlin?",
   "Was gibt es Neues in der KI-Forschung?",
-  "Rechne 18 % Rabatt auf 249,90 € aus",
-  "Erklär mir Quantencomputer in 3 Sätzen",
+  "Erinnere mich morgen um 9 Uhr an den Zahnarzttermin",
+  "Merk dir: Ich trinke meinen Kaffee schwarz",
 ];
+
+function userTimezone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
+
+type SendOptions = { voice?: boolean; onDelta?: (text: string) => void };
 
 function setUrlConversation(id: string | null) {
   const url = id ? `/?c=${id}` : "/";
@@ -35,6 +49,10 @@ export function ChatApp() {
   const [error, setError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [organizerOpen, setOrganizerOpen] = useState(false);
+  const [organizerTab, setOrganizerTab] = useState<OrganizerTab>("todo");
+  const [dataVersion, setDataVersion] = useState(0);
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -108,16 +126,33 @@ export function ChatApp() {
     });
   }
 
-  async function send(text: string) {
-    if (busy) return;
+  function openOrganizer(tab: OrganizerTab) {
+    setOrganizerTab(tab);
+    setOrganizerOpen(true);
+    setSidebarOpen(false);
+  }
+
+  // The conversation id must be current inside voice mode callbacks.
+  const activeIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+  const busyRef = useRef(false);
+
+  async function send(text: string, files: FileInfo[] = [], opts: SendOptions = {}) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setError(null);
     stickToBottom.current = true;
     const controller = new AbortController();
     abortRef.current = controller;
     setBusy(true);
+    const userParts: Part[] = [];
+    if (files.length) userParts.push({ type: "files", items: files });
+    if (text) userParts.push({ type: "text", text });
     setMessages((prev) => [
       ...prev,
-      { id: `u-${Date.now()}`, role: "user", parts: [{ type: "text", text }] },
+      { id: `u-${Date.now()}`, role: "user", parts: userParts },
       { id: `a-${Date.now()}`, role: "assistant", parts: [] },
     ]);
 
@@ -125,7 +160,13 @@ export function ChatApp() {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId: activeId ?? undefined, message: text }),
+        body: JSON.stringify({
+          conversationId: activeIdRef.current ?? undefined,
+          message: text,
+          attachments: files.map((f) => f.id),
+          timezone: userTimezone(),
+          voice: opts.voice === true,
+        }),
         signal: controller.signal,
       });
       if (res.status === 401) return handleUnauthorized();
@@ -137,7 +178,8 @@ export function ChatApp() {
       for await (const event of readNdjson<ChatEvent>(res.body)) {
         switch (event.type) {
           case "start":
-            if (!activeId) {
+            if (!activeIdRef.current) {
+              activeIdRef.current = event.conversationId;
               setActiveId(event.conversationId);
               setUrlConversation(event.conversationId);
               setConversations((prev) => [
@@ -147,6 +189,7 @@ export function ChatApp() {
             }
             break;
           case "text":
+            opts.onDelta?.(event.text);
             updateAssistant((parts) => appendText(parts, "text", event.text));
             break;
           case "thinking":
@@ -172,6 +215,7 @@ export function ChatApp() {
             break;
           case "error":
             setError(event.message);
+            opts.onDelta?.(`\n${event.message}`);
             break;
         }
       }
@@ -196,7 +240,9 @@ export function ChatApp() {
         ];
       });
       setBusy(false);
+      busyRef.current = false;
       abortRef.current = null;
+      setDataVersion((v) => v + 1);
       void refreshConversations();
     }
   }
@@ -231,12 +277,7 @@ export function ChatApp() {
   }
 
   function speak(text: string) {
-    if (!("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    const plain = text.replace(/[*_`#>|[\]()]/g, "").replace(/https?:\/\/\S+/g, "");
-    const utterance = new SpeechSynthesisUtterance(plain);
-    utterance.lang = "de-DE";
-    window.speechSynthesis.speak(utterance);
+    void speakText(text);
   }
 
   async function logout() {
@@ -268,6 +309,22 @@ export function ChatApp() {
           >
             ＋ Neues Gespräch
           </button>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => openOrganizer("todo")}
+              className="rounded-xl px-3 py-2 text-left text-sm text-muted transition hover:bg-panel-2 hover:text-text"
+            >
+              📋 Aufgaben
+            </button>
+            <button
+              type="button"
+              onClick={() => openOrganizer("memory")}
+              className="rounded-xl px-3 py-2 text-left text-sm text-muted transition hover:bg-panel-2 hover:text-text"
+            >
+              🧠 Gedächtnis
+            </button>
+          </div>
         </div>
         <nav className="mt-3 flex-1 overflow-y-auto px-2 pb-3" data-testid="conversation-list">
           {conversations.length === 0 && (
@@ -359,6 +416,14 @@ export function ChatApp() {
           </span>
           <button
             type="button"
+            onClick={() => openOrganizer("todo")}
+            className="rounded-lg px-2.5 py-1.5 text-lg hover:bg-panel-2"
+            aria-label="Aufgaben und Notizen"
+          >
+            📋
+          </button>
+          <button
+            type="button"
             onClick={newChat}
             className="rounded-lg px-2.5 py-1.5 text-lg hover:bg-panel-2"
             aria-label="Neues Gespräch"
@@ -382,7 +447,8 @@ export function ChatApp() {
                 {userName ? `Hallo ${userName.split(" ")[0]}, wie kann ich helfen?` : "Wie kann ich helfen?"}
               </h1>
               <p className="mt-2 text-sm text-muted">
-                Ich kann im Web suchen, das Wetter abrufen, rechnen und vieles mehr.
+                Ich suche im Web, lese Bilder und PDFs, merke mir, was dir wichtig ist, erinnere dich an
+                Termine und rede mit dir im Sprachmodus.
               </p>
               <div className="mt-8 grid w-full gap-2 sm:grid-cols-2">
                 {SUGGESTIONS.map((s) => (
@@ -420,8 +486,29 @@ export function ChatApp() {
           )}
         </div>
 
-        <Composer onSend={send} onStop={() => abortRef.current?.abort()} busy={busy} />
+        <Composer
+          onSend={(text, files) => void send(text, files)}
+          onStop={() => abortRef.current?.abort()}
+          onVoiceMode={() => setVoiceOpen(true)}
+          busy={busy}
+        />
       </main>
+
+      <Organizer
+        open={organizerOpen}
+        tab={organizerTab}
+        onTab={setOrganizerTab}
+        onClose={() => setOrganizerOpen(false)}
+        refreshKey={dataVersion}
+      />
+      <ReminderAlerts onChange={() => setDataVersion((v) => v + 1)} />
+      {voiceOpen && (
+        <VoiceMode
+          onAsk={(text, onDelta) => send(text, [], { voice: true, onDelta })}
+          onStop={() => abortRef.current?.abort()}
+          onClose={() => setVoiceOpen(false)}
+        />
+      )}
     </div>
   );
 }

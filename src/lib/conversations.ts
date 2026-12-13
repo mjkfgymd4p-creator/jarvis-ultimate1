@@ -4,6 +4,7 @@ import type {
   BetaMessageParam,
 } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { and, asc, desc, eq } from "drizzle-orm";
+import { normalizeHistory } from "./ai/context";
 import { getDb } from "./db";
 import { conversation, message } from "./db/schema";
 
@@ -72,12 +73,14 @@ export async function loadMessages(conversationId: string): Promise<BetaMessageP
     .from(message)
     .where(eq(message.conversationId, conversationId))
     .orderBy(asc(message.createdAt), asc(message.id));
-  return rows.map(
-    (r) =>
-      ({
-        role: r.role,
-        content: r.content as BetaMessageContentParam,
-      }) as BetaMessageParam,
+  return normalizeHistory(
+    rows.map(
+      (r) =>
+        ({
+          role: r.role,
+          content: r.content as BetaMessageContentParam,
+        }) as BetaMessageParam,
+    ),
   );
 }
 
@@ -92,8 +95,8 @@ function nextTimestamp(): Date {
 
 export async function appendMessage(
   conversationId: string,
-  role: "user" | "assistant",
-  content: BetaMessageContentParam,
+  role: "user" | "assistant" | "system",
+  content: BetaMessageContentParam | string,
 ) {
   const db = await getDb();
   const ts = nextTimestamp();

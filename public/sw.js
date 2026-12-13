@@ -1,6 +1,6 @@
 // Jarvis service worker: makes the app installable and shows an offline page
 // when there is no connection. API calls and chat streams are never cached.
-const CACHE = "jarvis-v1";
+const CACHE = "jarvis-v2";
 const PRECACHE = ["/offline.html", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -45,4 +45,17 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     event.respondWith(fetch(request).catch(() => caches.match("/offline.html")));
   }
+});
+
+// Clicking a reminder notification opens (or focuses) Jarvis.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+      for (const client of list) {
+        if ("focus" in client) return client.focus();
+      }
+      return self.clients.openWindow("/");
+    }),
+  );
 });
